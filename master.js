@@ -5,21 +5,13 @@ import fs from "node:fs";
 import readline from "node:readline";
 import { EventEmitter } from "node:events";
 import { channel } from "node:diagnostics_channel";
+import clusterConfig from "./cluster.config.js";
 
 export class ThorchestMaster extends EventEmitter {
   constructor(ConnectionType) {
     super();
     this.workers = new Map();
     this.setupCLI();
-    // Fazer if de conectionType
-    this.clients = {
-      tcp: null,
-      udp: null,
-      http: null,
-      webhookUrl: new Set([
-        "https://webhook.site/c336fb37-852f-4b64-9b02-c6d4d2afedb6",
-      ]), // Url de webhook, cada usuário deve ter a sua em caso de problemas
-    };
 
     this.on("notify", (payload) => this.processNotification(payload));
   }
@@ -93,12 +85,13 @@ export class ThorchestMaster extends EventEmitter {
     console.log(chalk.yellow("1") + " - Create a new Worker");
     console.log(chalk.yellow("2") + " - Listar workers filhos");
     console.log(chalk.yellow("3") + " - Notificações");
+    console.log(chalk.yellow("4") + " - Visualizar Árvore de Processos");
     console.log("-----------------------");
     console.log(chalk.dim("Pressione Ctrl+C para sair."));
   }
 
   processNotification(payload) {
-    fetch([...this.clients.webhookUrl][0], {
+    fetch(clusterConfig.webhookUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text: payload }),
@@ -165,6 +158,10 @@ export class ThorchestMaster extends EventEmitter {
     if (key.name === "2") {
       this.listWorkers(process.pid);
     }
+
+    if (key.name === "4") {
+      this.renderTree();
+    } 
     // Atalho rápido para limpar a tela
     if (key.name === "0") return this.renderMenu();
   }
@@ -183,6 +180,7 @@ export class ThorchestMaster extends EventEmitter {
 
   createWorker(fileName) {
     const child = fork("./proxy.js", [fileName], {
+      silent: true, // Cria stdin, stdout e stderr para o processo filho, isolado do pai
       env: { THORCHEST_MASTER_PID: process.pid },
     });
 
@@ -193,40 +191,52 @@ export class ThorchestMaster extends EventEmitter {
       file: fileName,
       children: [],
       uptime: Date.now(),
+      logs: [],
     };
 
     const workerKey = child.pid;
+
+    child.stdout.on("data", (data) => {
+      const line = data.toString();
+      workerData.logs.push({ type: "stdout", line, time: Date.now() });
+      if (workerData.logs.length > 100) workerData.logs.shift();
+      process.stdout.write(chalk.cyan(`[Worker ${child.pid}] `) + line);
+    });
 
     this.workers.set(workerKey, workerData);
 
     this.notify(`Worker ${workerKey} criado com sucesso!`, "success");
 
-
     child.on("message", (msg) => {
-      console.log("🚀 ~ ThorchestMaster ~ createWorker ~ msg:", msg)
+      console.log("🚀 ~ ThorchestMaster ~ createWorker ~ msg:", msg);
       if (msg.type === "NEW_SUB_WORKER") {
         const { pid, ppid, fileName } = msg.payload;
-        console.log("🚀 ~ ThorchestMaster ~ createWorker ~ msg:", msg)
-        
+        console.log("🚀 ~ ThorchestMaster ~ createWorker ~ msg:", msg);
+
         // Evita registrar o mesmo processo duas vezes
-        const alreadyExists = [...this.workers.values()].some(w => w.pid === pid);
+        const alreadyExists = [...this.workers.values()].some(
+          (w) => w.pid === pid,
+        );
         if (alreadyExists) return;
 
         // Registrar o neto no Map global
         this.workers.get(ppid).children.push(pid);
         this.workers.set(pid, {
-            pid,
-            ppid,
-            file: fileName,
-            children: [],
-            uptime: Date.now()
+          pid,
+          ppid,
+          file: fileName,
+          children: [],
+          uptime: Date.now(),
         });
 
         this.notify(`Novo Sub-Worker Detectado: ${pid} (Pai: ${ppid})`, "info");
       }
     });
+
     child.on("exit", (code) => {
-      this.notify(`Worker ${workerKey} saiu com código ${code}`, "error");
+      if (clustterConfig.notifyOnProcessExit) {
+        this.notify(`Worker ${workerKey} saiu com código ${code}`, "error");
+      }
       console.log(
         chalk.red(`\n❌ Worker ${workerKey} saiu com código ${code}`),
       );
@@ -236,35 +246,54 @@ export class ThorchestMaster extends EventEmitter {
 
   spawnSubParent(parentWorkerKey, fileName) {
     const parentWorker = this.workers.get(parentWorkerKey);
-    console.log("🚀 ~ ThorchestMaster ~ spawnSubParent ~ parentWorker:", parentWorker)
+    console.log(
+      "🚀 ~ ThorchestMaster ~ spawnSubParent ~ parentWorker:",
+      parentWorker,
+    );
     if (!parentWorker) {
       console.log(
         chalk.red(`Parent worker ${parentWorkerKey} não encontrado!`),
       );
       return;
     }
-
+    console.log(
+      "🚀 ~ ThorchestMaster ~ spawnSubParent ~ parentWorker.children.length :",
+      parentWorker.children.length,
+    );
+    if (parentWorker.children.length >= clusterConfig.maxChildrenPerProcess) {
+      const message = `⚠️ Worker ${parentWorkerKey} atingiu o limite máximo de filhos (${clusterConfig.maxChildrenPerProcess})`;
+      if (clusterConfig.notifyOnProcessLimit) {
+        this.notify(message, "error");
+      }
+      console.log(chalk.red(`\n${message}`));
+      setTimeout(() => this.renderMenu(), 2500);
+    }
     parentWorker.instance.send({
       type: "SPAWN_SUB_WORKER",
       payload: { fileName },
     });
-
   }
 
   async listWorkers(parentPid) {
     console.log(chalk.cyan(`\n--- Workers Ativos (${this.workers.size}) ---`));
-    [...this.workers.values()].filter((data) => data.ppid === parentPid).forEach((data, key) => {
-      console.log(`${chalk.bold(key)} | Arquivo: ${data.file} | Status: Online`);
-    });
+    [...this.workers.values()]
+      .filter((data) => data.ppid === parentPid)
+      .forEach((data, key) => {
+        console.log(
+          `${chalk.bold(key)} | Arquivo: ${data.file} | Status: Online`,
+        );
+      });
 
     const selectedWorker = await prompts({
       type: "select",
       name: "workerKey",
       message: "Selecione o worker para ver detalhes ou ações:",
-      choices: [...this.workers.keys()].filter((key) => this.workers.get(key).ppid === parentPid).map((key) => ({
-        title: key + " - " + this.workers.get(key).file,
-        value: key,
-      })),
+      choices: [...this.workers.keys()]
+        .filter((key) => this.workers.get(key).ppid === parentPid)
+        .map((key) => ({
+          title: key + " - " + this.workers.get(key).file,
+          value: key,
+        })),
     });
     if (selectedWorker.workerKey) {
       this.showWorkerDetails(selectedWorker.workerKey);
@@ -272,10 +301,52 @@ export class ThorchestMaster extends EventEmitter {
       console.log(chalk.red("\n❌ Worker não encontrado."));
       setTimeout(() => this.renderMenu(), 2000);
     }
-  
   }
 
+  renderTree() {
+    console.clear();
+    console.log(chalk.bold.blue("🌳 Árvore de Processos\n"));
 
+    const printNode = (pid, depth = 0, isLast = true, prefix = "") => {
+      const worker = this.workers.get(pid);
+      if (!worker) return;
+
+      const connector = depth === 0 ? "" : isLast ? "└── " : "├── ";
+      const uptime = Math.floor((Date.now() - worker.uptime) / 1000);
+
+      const line = `${prefix}${connector}${chalk.yellow(`[${pid}]`)} ${chalk.cyan(worker.file)} ${chalk.dim(`↑${uptime}s`)}`;
+      console.log(line);
+
+      const childPrefix =
+        depth === 0 ? "" : prefix + (isLast ? "    " : "│   ");
+
+      worker.children.forEach((childPid, index) => {
+        const isLastChild = index === worker.children.length - 1;
+        printNode(childPid, depth + 1, isLastChild, childPrefix);
+      });
+    };
+
+    // Pega só os workers raiz (filhos diretos do master)
+    const rootWorkers = [...this.workers.values()].filter(
+      (w) => w.ppid === process.pid,
+    );
+
+    // Nó do master
+    console.log(
+      `${chalk.bold.green(`[${process.pid}]`)} ${chalk.bold("MASTER")}`,
+    );
+
+    rootWorkers.forEach((worker, index) => {
+      const isLast = index === rootWorkers.length - 1;
+      printNode(worker.pid, 1, isLast, "");
+    });
+
+    console.log(chalk.dim("\nPressione qualquer tecla para voltar..."));
+    process.stdin.once("data", () => {
+      this.toggleRawMode(true);
+      this.renderMenu();
+    });
+  }
   async showWorkerDetails(workerKey) {
     const worker = this.workers.get(workerKey);
     if (!worker) {
@@ -308,34 +379,72 @@ export class ThorchestMaster extends EventEmitter {
       message: "\n\nSelecione uma ação:",
       choices: [
         { title: "Voltar ao menu", value: "back" },
-        { title: "Criar Sub-Worker", value: "spawn_sub" },
+        {
+          title: `Criar Sub-Worker ${worker.children.length == clusterConfig.maxChildrenPerProcess ? "- Você atingiu o limite de processos filhos!" : ""}`,
+          value: "spawn_sub",
+        },
         { title: "Finalizar Worker", value: "kill" },
-        { title: "Listar Sub-workers", value: "list_sub" },
+        {
+          title: `Listar Sub-workers(${worker.children.length})`,
+          value: "list_sub",
+        },
+        { title: "Ver logs ao vivo", value: "logs" },
       ],
     });
 
-    if(action.action === "back") {
+    if (action.action === "back") {
       this.toggleRawMode(true);
       this.renderMenu();
-      return
+      return;
     }
 
     if (action.action === "spawn_sub") {
+      if (worker.children.length == clusterConfig.maxChildrenPerProcess) {
+        this.notify(
+          `⚠️ Worker ${workerKey} atingiu o limite máximo de filhos (${clusterConfig.maxChildrenPerProcess})`,
+          "error",
+        );
+        console.log(
+          chalk.red(
+            `\n⚠️ Worker ${workerKey} atingiu o limite máximo de filhos (${clusterConfig.maxChildrenPerProcess})`,
+          ),
+        );
+        setTimeout(() => this.renderMenu(), 2500);
+        return;
+      }
+
       const subFileResponse = await prompts({
         type: "text",
         name: "subFileName",
         message: "Nome do arquivo para o Sub-Worker (ex: api.js):",
       });
-      
-      if (subFileResponse.subFileName) { 
+
+      if (subFileResponse.subFileName) {
         const subFilePath = `./workers/${subFileResponse.subFileName}`;
         if (fs.existsSync(subFilePath)) {
           this.spawnSubParent(workerKey, subFilePath);
           console.log(chalk.green("\n✅ Sub-Worker criado com sucesso!"));
         } else {
-          console.log(chalk.red("\n❌ Arquivo não encontrado para Sub-Worker."));
+          console.log(
+            chalk.red("\n❌ Arquivo não encontrado para Sub-Worker."),
+          );
         }
       }
+    }
+
+    if (action.action === "logs") {
+      console.clear();
+      console.log(chalk.bold.blue(`🚀 Logs do Worker ${workerKey}\n`));
+      worker.logs.forEach((log) => {
+        const logTime = new Date(log.time).toLocaleTimeString();
+        const logLine = `[${logTime}] ${log.line}`;
+        console.log(chalk.cyan(logLine));
+      });
+      console.log(chalk.dim("\nPressione qualquer tecla para voltar..."));
+      process.stdin.once("data", () => {
+        this.showWorkerDetails(workerKey);
+      });
+      return;
     }
 
     if (action.action === "kill") {
@@ -349,7 +458,7 @@ export class ThorchestMaster extends EventEmitter {
       if (!confirm.confirmKill) {
         return this.showWorkerDetails(workerKey);
       }
-      worker.instance.kill();  // Talvez tenha q criar esse metodo no proxy para matar os filhos também, ou usar um pacote tipo tree-kill
+      worker.instance.kill(); // Talvez tenha q criar esse metodo no proxy para matar os filhos também, ou usar um pacote tipo tree-kill
       console.log(chalk.green("\n✅ Worker finalizado com sucesso!"));
     }
 
@@ -362,8 +471,7 @@ export class ThorchestMaster extends EventEmitter {
       }
     }
 
-
     this.toggleRawMode(true);
     this.renderMenu();
-  } 
+  }
 }
