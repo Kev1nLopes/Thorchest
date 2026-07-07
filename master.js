@@ -6,6 +6,7 @@ import readline from "node:readline";
 import { EventEmitter } from "node:events";
 import { channel } from "node:diagnostics_channel";
 import clusterConfig from "./cluster.config.js";
+import pidusage from "pidusage";
 
 export class ThorchestMaster extends EventEmitter {
   constructor(ConnectionType) {
@@ -161,7 +162,7 @@ export class ThorchestMaster extends EventEmitter {
 
     if (key.name === "4") {
       this.renderTree();
-    } 
+    }
     // Atalho rápido para limpar a tela
     if (key.name === "0") return this.renderMenu();
   }
@@ -207,6 +208,28 @@ export class ThorchestMaster extends EventEmitter {
 
     this.notify(`Worker ${workerKey} criado com sucesso!`, "success");
 
+    const memoryMonitor = setInterval(async () => {
+      try {
+        const stats = await pidusage(child.pid);
+        const memoryMB = stats.memory / 1024 / 1024;
+
+        workerData.memoryUsage = memoryMB;
+        if (memoryMB > clusterConfig.maxMemoryPerProcess) {
+          this.notify(
+            `⚠️ Worker ${workerKey} excedeu o limite de memória: ${memoryMB.toFixed(1)}MB / ${clusterConfig.maxMemoryPerProcess}MB`,
+            "error",
+          );
+
+          if (clusterConfig.killOnMemoryLimit) {
+            child.kill();
+          }
+        }
+      } catch (err) {
+        // Processo já morreu, limpa o intervalo
+        clearInterval(memoryMonitor);
+      }
+    }, 1000);
+
     child.on("message", (msg) => {
       console.log("🚀 ~ ThorchestMaster ~ createWorker ~ msg:", msg);
       if (msg.type === "NEW_SUB_WORKER") {
@@ -246,20 +269,12 @@ export class ThorchestMaster extends EventEmitter {
 
   spawnSubParent(parentWorkerKey, fileName) {
     const parentWorker = this.workers.get(parentWorkerKey);
-    console.log(
-      "🚀 ~ ThorchestMaster ~ spawnSubParent ~ parentWorker:",
-      parentWorker,
-    );
     if (!parentWorker) {
       console.log(
         chalk.red(`Parent worker ${parentWorkerKey} não encontrado!`),
       );
       return;
     }
-    console.log(
-      "🚀 ~ ThorchestMaster ~ spawnSubParent ~ parentWorker.children.length :",
-      parentWorker.children.length,
-    );
     if (parentWorker.children.length >= clusterConfig.maxChildrenPerProcess) {
       const message = `⚠️ Worker ${parentWorkerKey} atingiu o limite máximo de filhos (${clusterConfig.maxChildrenPerProcess})`;
       if (clusterConfig.notifyOnProcessLimit) {
@@ -361,6 +376,7 @@ export class ThorchestMaster extends EventEmitter {
     console.log(`PPID: ${worker.ppid}`);
     console.log(`Arquivo: ${worker.file}`);
     console.log(`Uptime: ${Math.floor((Date.now() - worker.uptime) / 1000)}s`);
+    console.log(`Memória: ${worker.memoryUsage ? worker.memoryUsage.toFixed(2) : "N/A"} MB`);
     console.log(`Sub-workers: ${worker.children.length}`);
 
     if (worker.children.length > 0) {
